@@ -33,6 +33,7 @@ NODE = "🇪🇪 Эстония (запасной)"
 TRANSLIT = {
     "Владислав": "vladislav", "Игорь": "igor", "Оля": "olya", "Антон": "anton",
     "Юля": "yulya", "Наташа": "natasha", "Валера": "valera", "Даша": "dasha",
+    "Артем": "artem", "Артём": "artem",
 }
 
 
@@ -95,6 +96,15 @@ def clash_for(password: str, obfs: str, user: str) -> str:
             '    down: "500 Mbps"\n')
 
 
+def sing_for(password: str, obfs: str, user: str) -> dict:
+    """sing-box outbound. Hysteria2 auth is one string, so userpass goes as «user:pass»."""
+    return {"type": "hysteria2", "tag": NODE, "server": HOST, "server_port": PORT,
+            "password": f"{user}:{password}",
+            "up_mbps": 200, "down_mbps": 500,
+            "obfs": {"type": "salamander", "password": obfs},
+            "tls": {"enabled": True, "server_name": HOST, "alpn": ["h3"]}}
+
+
 def main() -> int:
     users_meta = {name: data for name, data in
                   json.loads((ROOT / "users.json").read_text()).items()
@@ -114,26 +124,31 @@ def main() -> int:
     write_auth_block(state)
 
     for name, data in users_meta.items():
-        token = data["token"]
-        d = SUBS / token
-        if not d.is_dir():
-            continue
-        user = username_for(name, token)
+        user = username_for(name, data["token"])
         pw = state[user]["password"]
         node = {"name": NODE, "link": link_for(pw, obfs, user),
-                "clash": clash_for(pw, obfs, user)}
-        # Чужие доп. узлы (владельцу выдаются вручную: FR/NL для Gemini) не затираем:
-        # пересборка UDP-узла не должна сносить то, что добавлено не ей.
-        keep = []
-        ep = d / "extra_nodes.json"
-        if ep.exists():
-            try:
-                keep = [e for e in json.loads(ep.read_text())
-                        if isinstance(e, dict) and not str(e.get("link", "")).startswith("hysteria2://")]
-            except (ValueError, OSError):
-                keep = []
-        ep.write_text(json.dumps([node] + keep, ensure_ascii=False, indent=1))
-        print(f"{name:12s} {token}  -> {user}")
+                "clash": clash_for(pw, obfs, user), "sing": sing_for(pw, obfs, user)}
+        # Один и тот же UDP-узел кладём в оба бандла человека — основной и LTE:
+        # если TCP-вход режут, у него остаётся тот же ключ, а не пустой список.
+        dirs = [t for t in dict.fromkeys([data.get("token"), data.get("token_lte")]) if t]
+        touched = []
+        for token in dirs:
+            d = SUBS / token
+            if not d.is_dir():
+                continue
+            # Чужие доп. узлы (владельцу выдаются вручную: FR/NL для Gemini) не затираем:
+            # пересборка UDP-узла не должна сносить то, что добавлено не ей.
+            keep = []
+            ep = d / "extra_nodes.json"
+            if ep.exists():
+                try:
+                    keep = [e for e in json.loads(ep.read_text())
+                            if isinstance(e, dict) and not str(e.get("link", "")).startswith("hysteria2://")]
+                except (ValueError, OSError):
+                    keep = []
+            ep.write_text(json.dumps([node] + keep, ensure_ascii=False, indent=1))
+            touched.append(token[:6])
+        print(f"{name:12s} -> {user:10s} dirs={touched}")
 
     if "--apply" in sys.argv:
         subprocess.run([sys.executable, str(ROOT / "make_sub.py")],

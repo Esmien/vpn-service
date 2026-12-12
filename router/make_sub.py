@@ -234,6 +234,10 @@ def clash_proxy_from_link(link: str, name: str) -> str:
         body += f"    reality-opts:\n      public-key: {q.get('pbk', '')}\n      short-id: {q.get('sid', '')}\n"
     if net == "grpc":
         body += f"    grpc-opts:\n      grpc-service-name: {q.get('serviceName', '')}\n"
+    elif net == "xhttp":
+        # mihomo >= 1.19 понимает xhttp только с xhttp-opts; без них узел молча не подключается
+        body += (f"    xhttp-opts:\n      path: {json.dumps(q.get('path', '/'))}\n"
+                 f"      headers:\n        Host: {q.get('host', u.hostname)}\n")
     elif net == "ws":
         body += (f"    ws-opts:\n      path: {json.dumps(q.get('path', '/'))}\n"
                  f"      headers:\n        Host: {q.get('host', u.hostname)}\n")
@@ -244,6 +248,8 @@ def sb_link(link: str, name: str) -> dict:
     u = urllib.parse.urlparse(link)
     q = dict(urllib.parse.parse_qsl(u.query))
     net = q.get("type", "tcp")
+    if net == "xhttp":  # sing-box не умеет xhttp — узел молча не подключился бы
+        return {}
     out = {"type": u.scheme, "tag": name, "server": u.hostname, "server_port": u.port}
     if u.scheme == "vless":
         out["uuid"] = urllib.parse.unquote(u.username or "")
@@ -285,11 +291,16 @@ def token_uid(token_dir: Path) -> str:
 def build_whitelist(token_dir: Path, uid: str) -> None:
     """Bundle with the whitelist (RU entry) nodes only — clients reach them directly."""
     _, white = load_nodes()
-    links = [w["link"] for w in white]
+    # Доп. узлы (UDP-резерв) идут и в LTE-бандл: когда провайдер режет TCP к нам,
+    # у человека есть тот же промаркированный узел, а не только ссылки провайдера.
+    extra = _extra_nodes(token_dir)
+    links = [w["link"] for w in white] + [e["link"] for e in extra if e.get("link")]
     (token_dir / "list.txt").write_text(base64.b64encode(("\n".join(links) + "\n").encode()).decode() + "\n")
 
     proxies = "".join(clash_proxy_from_link(w["link"], w["name"]) for w in white)
+    proxies += "".join(e.get("clash", "") for e in extra)
     names = "".join(f'      - {json.dumps(w["name"], ensure_ascii=False)}\n' for w in white)
+    names += "".join(f'      - {json.dumps(e["name"], ensure_ascii=False)}\n' for e in extra if e.get("name"))
     (token_dir / "clash.yaml").write_text(f"""# Esmien VPN (LTE) — белые списки
 # Узлы подключаются напрямую, мимо нашего сервера: работают, когда провайдер режет всё, кроме РФ-адресов
 mixed-port: 7890
@@ -320,11 +331,14 @@ rules:
   - MATCH,{WHITE_GROUP}
 """)
 
-    outs = [sb_link(w["link"], w["name"]) for w in white] + [{"type": "direct", "tag": "direct"}]
+    outs = [o for o in (sb_link(w["link"], w["name"]) for w in white) if o]
+    outs += [e["sing"] for e in extra if e.get("sing")]
+    outs += [{"type": "direct", "tag": "direct"}]
+    first_name = next((o["tag"] for o in outs if o.get("tag") != "direct"), "direct")
     sing = {"log": {"level": "warn"},
             "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
             "outbounds": outs,
-            "route": {"rules": [{"domain_suffix": [".esmien.ru"], "outbound": "direct"}, {"outbound": white[0]["name"] if white else "direct"}]}}
+            "route": {"rules": [{"domain_suffix": [".esmien.ru"], "outbound": "direct"}, {"outbound": first_name}]}}
     (token_dir / "singbox.json").write_text(json.dumps(sing, indent=2, ensure_ascii=False))
     token_dir.chmod(0o755)
 
@@ -430,6 +444,17 @@ proxies:
     else:
         outs = [out]
         match_tag = META_TAG
+    # Правило обязано ссылаться на существующий outbound: REALITY/Vision в выдачу не
+    # попадают (v_link пуст), и прежний match_tag давал конфиг, который sing-box
+    # отвергал целиком («outbound not found»), — то есть sing-box-клиент не получал
+    # вообще ничего. Основной — TCP-узел, наличие проверяем по факту.
+    _tags = [o["tag"] for o in outs if o]
+    for _pref in (WS_COMPAT_TAG, META_TAG, REALITY_TAG):
+        if _pref in _tags:
+            match_tag = _pref
+            break
+    else:
+        match_tag = _tags[0] if _tags else "direct"
     sing = {"log": {"level": "warn"},
             "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1",
                           "listen_port": 2080}],
